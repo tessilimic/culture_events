@@ -13,24 +13,36 @@ Construire un chatbot intelligent capable de répondre aux questions des utilisa
 
 | Rôle | Librairie | Remarque |
 |---|---|---|
+| Collecte | `requests` | API publique Open Agenda (OpenDataSoft), sans clé |
+| Manipulation des données | `pandas`, `pyarrow` | Nettoyage, filtres, stockage Parquet |
 | Orchestration RAG | `langchain`, `langchain-community` | |
 | Base vectorielle | `faiss-cpu` | Version CPU : aucune carte graphique requise |
 | Embeddings | `langchain-huggingface`, `sentence-transformers` | Modèles exécutés en local |
 | Calcul (embeddings) | `torch` (version CPU) | Les librairies CUDA (plusieurs Go) ne sont pas téléchargées |
+| Vecteurs (embeddings) | `mistralai` (`mistral-embed`) | Nécessite une clé API Mistral |
 | LLM | `mistralai` | Nécessite une clé API Mistral |
 | Secrets | `python-dotenv` | Lecture de la clé depuis `.env` |
 | Notebooks | `jupyter`, `ipykernel` | |
+| Tests | `pytest` | |
 
 ## Structure du projet
 
 ```
 .
 ├── notebooks/
-│   └── 01_imports_et_configuration.ipynb   # Imports et initialisation du client Mistral
+│   ├── 01_imports_et_configuration.ipynb   # Imports et initialisation du client Mistral
+│   └── 02_collecte_et_verification.ipynb   # Contrôle des données : zone, période, qualité, vecteurs
 ├── src/
 │   └── chatbot_rag_culture/     # Code source du package Python
-│       ├── __init__.py
-│       └── config.py            # Lecture de la clé API Mistral (.env / variable d'env.)
+│       ├── config.py            # Zone (Paris), période, chemins, clé API Mistral
+│       ├── openagenda.py        # Collecte des événements via l'API Open Agenda
+│       ├── preprocessing.py     # Nettoyage, filtres et structuration (pandas)
+│       ├── embeddings.py        # Vectorisation avec Mistral (lots, reprises, cache)
+│       └── pipeline.py          # Enchaîne collecte -> nettoyage -> chunks -> vecteurs
+├── tests/                       # Tests unitaires (pytest) + tests d'intégration
+├── data/                        # Données générées par le pipeline (NON versionné)
+│   ├── raw/                     #   réponses brutes de l'API
+│   └── processed/               #   events.parquet, chunks.parquet, embeddings.npy…
 ├── .venv/                       # Environnement virtuel (local, NON versionné)
 ├── .env                         # Vos secrets (local, NON versionné) : à créer
 ├── .env.example                 # Modèle du fichier .env (versionné, sans vraie clé)
@@ -130,6 +142,43 @@ Ouvrez ensuite `notebooks/01_imports_et_configuration.ipynb` et vérifiez que le
 
 **Avec VS Code :** ouvrez le dossier du projet, ouvrez le notebook, puis *Select Kernel* → *Python Environments* → `.venv`.
 
+### 6. Récupérer et vectoriser les événements
+
+```bash
+# Pipeline complet : téléchargement Open Agenda -> nettoyage -> chunks -> vecteurs Mistral
+uv run python -m chatbot_rag_culture.pipeline
+
+# Sans appel à Mistral (pas besoin de clé API) : utile pour tester la collecte
+uv run python -m chatbot_rag_culture.pipeline --skip-embeddings
+
+# Rejouer le nettoyage sur des données déjà téléchargées (sans réseau)
+uv run python -m chatbot_rag_culture.pipeline --skip-embeddings --raw-file data/raw/openagenda_paris_AAAAMMJJ.json
+```
+
+Durée indicative : téléchargement en quelques secondes ; vectorisation d'environ 13 000 chunks en
+quelques minutes (environ 4 millions de tokens envoyés à `mistral-embed`).
+Si la vectorisation est interrompue, relancez la commande : les vecteurs déjà calculés sont en cache
+et ne sont ni recalculés ni refacturés.
+
+Le pipeline affiche un **rapport qualité** (aussi enregistré dans `data/processed/quality_report.json`)
+indiquant combien d'événements ont été écartés et pourquoi. Le notebook
+`02_collecte_et_verification.ipynb` permet ensuite de contrôler les données en détail.
+
+### 7. Lancer les tests
+
+```bash
+# Tests unitaires : rapides, sans réseau ni clé API
+uv run pytest
+
+# Tests d'intégration : appellent réellement Open Agenda (et Mistral si la clé est configurée)
+uv run pytest -m integration
+```
+
+Les tests d'intégration vérifient aussi les vecteurs produits par le pipeline (étape 6) :
+un vecteur par chunk, vecteurs valides et alignés sur les bons textes, et **pertinence de la
+recherche** (pour « concert de jazz », au moins 7 des 10 événements les plus proches doivent parler de jazz).
+Ces tests sont ignorés tant que le pipeline n'a pas été lancé avec la vectorisation.
+
 ### En cas de problème
 
 | Symptôme | Cause probable / solution |
@@ -137,6 +186,43 @@ Ouvrez ensuite `notebooks/01_imports_et_configuration.ipynb` et vérifiez que le
 | `RuntimeError: Clé API Mistral introuvable` | Le fichier `.env` manque ou ne contient pas `MISTRAL_API_KEY` (étape 3). |
 | `ModuleNotFoundError` dans un notebook | Le notebook n'utilise pas le noyau du projet : refaites l'étape 4 et sélectionnez **Python (chatbot-rag-culture)**. |
 | `DeprecationWarning: langchain-community is being sunset` | Simple avertissement, sans conséquence : voir la note ci-dessous. |
+| `FileNotFoundError: ... events.parquet` dans le notebook 02 | Lancez d'abord le pipeline (étape 6). |
+| Erreur 401 pendant la vectorisation | Clé API Mistral invalide : vérifiez `.env`. |
+
+## Données : source, filtres et nettoyage
+
+**Source.** Jeu de données public [« Événements publics OpenAgenda »](https://public.opendatasoft.com/explore/dataset/evenements-publics-openagenda/),
+mis à jour quotidiennement et accessible sans clé API.
+
+**Filtre de localisation : Paris intra-muros.** Les saisies d'Open Agenda sont hétérogènes (« PARIS », « Paris 20ème »,
+« 75018 Paris »…) et parfois incohérentes (ville « Paris » avec des coordonnées dans la Somme, code postal 75020
+pour une adresse à Bagnolet). Un événement est retenu si :
+- **la ville est Paris**, ou bien le code postal commence par 75 et la ville est absente ou l'adresse mentionne Paris ;
+- **et** ses coordonnées GPS sont dans Paris (bois de Boulogne et de Vincennes inclus).
+
+**Filtre de période.** On garde les événements dont la dernière date est postérieure à aujourd'hui moins 1 an :
+un an d'historique, plus tous les événements en cours et à venir. Les dates aberrantes sont écartées :
+début dans plus de 3 ans (date bidon « 01/01/2032 »), ou fin dans plus de 10 ans (« an 2503 »).
+
+**Données manquantes ou incorrectes.**
+
+| Problème | Traitement |
+|---|---|
+| Sans identifiant, sans titre, dates absentes ou début > fin | Événement écarté |
+| Identifiant en double | On garde la version la plus récente |
+| Description absente | Événement conservé (titre, dates et lieu restent utiles) |
+| HTML, Markdown, entités (`&nbsp;`) dans les textes | Convertis en texte brut |
+| Coordonnées hors bornes, âges incohérents (min > max) | Valeur remplacée par une valeur manquante |
+| Statut et format en JSON multilingue | Libellé français extrait (« Annulé », « En ligne »…) |
+
+**Structuration pour la base vectorielle.** Chaque événement donne un texte qui commence par un en-tête
+(titre, dates, lieu, mots-clés, tarifs, âge, statut), suivi de la description. Les descriptions longues sont
+découpées en chunks d'environ 1 500 caractères, et chaque chunk reprend l'en-tête : un passage retrouvé seul
+reste compréhensible. Les chunks sont vectorisés avec `mistral-embed` (vecteurs de dimension 1024).
+
+**Point de vigilance : tous les événements ne sont pas culturels.** Environ 19 % des événements parisiens
+viennent de l'agenda « Mes événements France Travail » (recrutement, ateliers emploi). Ils sont conservés pour
+l'instant ; la colonne `source_agenda` permet de les exclure.
 
 ## Notes techniques
 

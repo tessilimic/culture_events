@@ -17,3 +17,9 @@ venv/
 # Jupyter / Anaconda
 .ipynb_checkpoints/
 anaconda_projects/
+
+# Données générées par le pipeline (re-téléchargeables, volumineuses)
+data/
+
+# Tests
+.pytest_cache/
