@@ -46,6 +46,7 @@ COLUMNS = {
     "daterange_fr": "date_range",
     "firstdate_begin": "first_begin",
     "lastdate_end": "last_end",
+    "timings": "timings",
     "updatedat": "updated_at",
     "location_name": "location_name",
     "location_address": "address",
@@ -71,6 +72,7 @@ OUTPUT_COLUMNS = [
     "date_range",
     "first_begin",
     "last_end",
+    "occurrences",
     "location_name",
     "address",
     "postal_code",
@@ -179,6 +181,38 @@ def parse_coordinates(value: Any) -> tuple[float | None, float | None]:
     if not (-90 <= lat <= 90 and -180 <= lon <= 180) or (lat == 0 and lon == 0):
         return None, None
     return lat, lon
+
+
+MAX_OCCURRENCES = 500  # séances conservées par événement (les plus anciennes sont ignorées)
+
+
+def parse_timings(
+    value: Any, first_begin: pd.Timestamp, last_end: pd.Timestamp, cutoff: pd.Timestamp
+) -> list[dict[str, str]]:
+    """Séances d'un événement : liste de {"begin", "end"} (ISO, UTC), triée.
+
+    Seules les séances qui se terminent après ``cutoff`` sont gardées. Si le champ est
+    absent ou illisible, on se rabat sur une séance unique [first_begin, last_end].
+    """
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            value = None
+    occurrences = []
+    if isinstance(value, list):
+        for item in value:
+            if not isinstance(item, dict):
+                continue
+            begin = pd.to_datetime(item.get("begin"), utc=True, errors="coerce")
+            end = pd.to_datetime(item.get("end"), utc=True, errors="coerce")
+            if pd.isna(begin) or pd.isna(end) or begin > end or end < cutoff:
+                continue
+            occurrences.append((begin, end))
+    if not occurrences and pd.notna(first_begin) and pd.notna(last_end):
+        occurrences = [(first_begin, last_end)]
+    occurrences = sorted(set(occurrences))[-MAX_OCCURRENCES:]
+    return [{"begin": b.isoformat(), "end": e.isoformat()} for b, e in occurrences]
 
 
 def normalize_city(value: Any) -> str | None:
@@ -374,7 +408,14 @@ def prepare_events(
     drop(~location_mask(df, zone), "hors_zone")
     drop(~period_mask(df, now, lookback_days), "hors_periode")
 
-    # 6. Description et document final
+    # 6. Séances exactes (utiles pour répondre « ce week-end », « samedi »…)
+    cutoff = pd.Timestamp(now - timedelta(days=lookback_days))
+    df["occurrences"] = [
+        parse_timings(t, b, e, cutoff)
+        for t, b, e in zip(df["timings"], df["first_begin"], df["last_end"])
+    ]
+
+    # 7. Description et document final
     df["description"] = [
         _best_description(s, l)
         for s, l in zip(df["short_description"], df["long_description"])

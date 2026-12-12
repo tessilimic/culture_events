@@ -52,6 +52,9 @@ HNSW_M = 64
 HNSW_EF_CONSTRUCTION = 200  # qualité du graphe à la construction
 HNSW_EF_SEARCH = 64  # largeur d'exploration à la recherche : compromis vitesse / rappel
 
+# Recouvrement minimal pour qu'une séance commencée AVANT la période compte (filtre de dates)
+MIN_OVERLAP_S = 3 * 3600
+
 # Métadonnées enregistrées avec chaque vecteur
 METADATA_FIELDS = [
     "chunk_id",
@@ -65,6 +68,7 @@ METADATA_FIELDS = [
     "last_end",
     "first_begin_ts",
     "last_end_ts",
+    "occurrences",  # séances : liste de [début, fin] en horodatage (secondes)
     "location_name",
     "address",
     "postal_code",
@@ -145,7 +149,8 @@ def _clean(value: Any) -> Any:
 def build_metadata(chunks: pd.DataFrame, events: pd.DataFrame) -> list[dict[str, Any]]:
     """Métadonnées de chaque chunk : infos du chunk + infos de son événement."""
     event_columns = [
-        "uid", "description", "date_range", "address", "postal_code", "city", "lat", "lon",
+        "uid", "description", "date_range", "occurrences", "address", "postal_code", "city",
+        "lat", "lon",
         "keywords", "conditions", "age_min", "age_max", "status", "attendance_mode",
         "source_agenda",
     ]
@@ -153,6 +158,12 @@ def build_metadata(chunks: pd.DataFrame, events: pd.DataFrame) -> list[dict[str,
     # Horodatages numériques (secondes) pour filtrer rapidement par date
     merged["first_begin_ts"] = merged["first_begin"].map(lambda d: d.timestamp())
     merged["last_end_ts"] = merged["last_end"].map(lambda d: d.timestamp())
+    merged["occurrences"] = merged["occurrences"].map(
+        lambda occ: [
+            [pd.Timestamp(o["begin"]).timestamp(), pd.Timestamp(o["end"]).timestamp()]
+            for o in (occ if occ is not None else [])
+        ]
+    )
     return [
         {field: _clean(row[field]) for field in METADATA_FIELDS}
         for row in merged.to_dict(orient="records")
@@ -259,14 +270,29 @@ def load_vectorstore(
 def date_filter(
     date_from: datetime | None = None, date_to: datetime | None = None
 ) -> Callable[[dict], bool] | None:
-    """Filtre de métadonnées : événements qui ont lieu (au moins en partie) dans [from, to]."""
+    """Filtre de métadonnées : événements dont au moins une SÉANCE a lieu dans [from, to].
+
+    Un événement « les mercredis » du 1er au 31 n'est donc pas retenu pour un samedi.
+    Une séance compte si elle COMMENCE dans la période, ou si elle la recouvre pendant
+    au moins ``MIN_OVERLAP_S`` (ex. exposition en cours) : une soirée du dimanche qui
+    finit à 2 h du matin n'est pas proposée pour « la semaine prochaine ».
+    Sans séances connues, on se rabat sur la période globale [début, fin].
+    """
     if date_from is None and date_to is None:
         return None
     start = date_from.timestamp() if date_from else -math.inf
     end = date_to.timestamp() if date_to else math.inf
 
     def keep(metadata: dict) -> bool:
-        return metadata["last_end_ts"] >= start and metadata["first_begin_ts"] <= end
+        if metadata["last_end_ts"] < start or metadata["first_begin_ts"] > end:
+            return False
+        occurrences = metadata.get("occurrences")
+        if not occurrences:
+            return True
+        return any(
+            o_begin <= end and (o_begin >= start or o_end - start >= MIN_OVERLAP_S)
+            for o_begin, o_end in occurrences
+        )
 
     return keep
 

@@ -20,7 +20,7 @@ Construire un chatbot intelligent capable de répondre aux questions des utilisa
 | Embeddings | `langchain-huggingface`, `sentence-transformers` | Modèles exécutés en local |
 | Calcul (embeddings) | `torch` (version CPU) | Les librairies CUDA (plusieurs Go) ne sont pas téléchargées |
 | Vecteurs (embeddings) | `mistralai` (`mistral-embed`) | Nécessite une clé API Mistral |
-| LLM | `mistralai` | Nécessite une clé API Mistral |
+| LLM (chatbot) | `langchain-mistralai` (`mistral-small`, `mistral-medium`) | Nécessite une clé API Mistral |
 | Secrets | `python-dotenv` | Lecture de la clé depuis `.env` |
 | Notebooks | `jupyter`, `ipykernel` | |
 | Tests | `pytest` | |
@@ -32,7 +32,8 @@ Construire un chatbot intelligent capable de répondre aux questions des utilisa
 ├── notebooks/
 │   ├── 01_imports_et_configuration.ipynb   # Imports et initialisation du client Mistral
 │   ├── 02_collecte_et_verification.ipynb   # Contrôle des données : zone, période, qualité, vecteurs
-│   └── 03_base_vectorielle_faiss.ipynb     # Index Faiss : vérification, choix de l'algorithme, recherches
+│   ├── 03_base_vectorielle_faiss.ipynb     # Index Faiss : vérification, choix de l'algorithme, recherches
+│   └── 04_chatbot_rag.ipynb                # Démonstration du chatbot (scénarios, sources, scores)
 ├── src/
 │   └── chatbot_rag_culture/     # Code source du package Python
 │       ├── config.py            # Zone (Paris), période, chemins, clé API Mistral
@@ -41,6 +42,7 @@ Construire un chatbot intelligent capable de répondre aux questions des utilisa
 │       ├── embeddings.py        # Vectorisation avec Mistral (lots, reprises, cache)
 │       ├── vectorstore.py       # Base vectorielle Faiss via LangChain : index, métadonnées, recherche
 │       ├── projector.py         # Export de l'index vers TensorFlow Embedding Projector
+│       ├── chatbot.py           # Chatbot RAG : chaîne LangChain Faiss + Mistral, interface en ligne de commande
 │       └── pipeline.py          # Enchaîne collecte -> nettoyage -> chunks -> vecteurs -> index
 ├── tests/                       # Tests unitaires (pytest) + tests d'intégration
 ├── data/                        # Données générées par le pipeline (NON versionné)
@@ -170,7 +172,27 @@ Le pipeline affiche un **rapport qualité** (aussi enregistré dans `data/proces
 indiquant combien d'événements ont été écartés et pourquoi. Le notebook
 `02_collecte_et_verification.ipynb` permet ensuite de contrôler les données en détail.
 
-### 7. Lancer les tests
+### 7. Discuter avec le chatbot
+
+```bash
+uv run python -m chatbot_rag_culture.chatbot
+# Avec un profil (recommandations personnalisées) et l'affichage des sources et scores :
+uv run python -m chatbot_rag_culture.chatbot --interets "jazz, théâtre" --enfants --budget "gratuit" --sources
+```
+
+Depuis Python ou un notebook :
+
+```python
+from chatbot_rag_culture.chatbot import ChatSession, CultureChatbot
+
+session = ChatSession(CultureChatbot(), profile={"centres_interet": ["jazz"], "avec_enfants": True})
+reponse = session.ask("Quels concerts ce week-end ?")
+print(reponse.answer)    # réponse rédigée
+reponse.sources          # événements utilisés, avec leur score de similarité
+reponse = session.ask("Et le mois prochain ?")  # la conversation est mémorisée
+```
+
+### 8. Lancer les tests
 
 ```bash
 # Tests unitaires : rapides, sans réseau ni clé API
@@ -179,6 +201,12 @@ uv run pytest
 # Tests d'intégration : appellent réellement Open Agenda (et Mistral si la clé est configurée)
 uv run pytest -m integration
 ```
+
+Les **scénarios d'interaction** avec le vrai chatbot (`tests/test_chatbot_scenarios.py`, inclus dans
+`-m integration`, environ 2 minutes) testent : recherche simple, dates relatives (« ce week-end »), relance
+(« et le mois prochain ? »), profil famille, événements passés, salutation, questions hors sujet, tentatives
+d'injection, question en anglais, demande introuvable, langage familier. La qualité des réponses
+(pertinence, fidélité aux sources, rédaction) y est notée de 1 à 5 par un modèle juge (`mistral-large`).
 
 Les tests d'intégration vérifient aussi la base vectorielle : index complet et cohérent, pertinence des
 recherches via LangChain, filtre « à venir », rappel de HNSW par rapport à la recherche exacte, et vitesse.
@@ -270,6 +298,34 @@ agenda source, mot-clé ou arrondissement.
 
 > L'index stocke ses documents au format pickle (format LangChain) : ne chargez jamais un index venant d'une
 > source inconnue.
+
+## Chatbot (RAG)
+
+Chaîne LangChain (LCEL) en trois étapes :
+
+1. **Analyse de la question** (`mistral-small`, sortie JSON validée par Pydantic) : intention (recherche
+   d'événements, conversation, hors sujet), requête de recherche reformulée, période et langue. Elle tient compte
+   des 3 derniers échanges (relances) et du profil. Les repères de dates (« ce week-end », « le mois
+   prochain »…) sont **calculés en Python** et fournis au modèle, qui se trompait sur ces calculs.
+2. **Recherche Faiss** : similarité cosinus, et seuls les résultats au-dessus de 0,70 et à moins de 0,06 du
+   meilleur score sont gardés. Le filtre porte sur les **séances réelles** de chaque événement (un événement
+   « les mercredis » n'est pas proposé pour un samedi). Par défaut, seuls les événements à venir sont proposés.
+3. **Rédaction** (`mistral-medium`) : la réponse est fondée uniquement sur les événements retrouvés (titre,
+   séances, lieu, tarif, lien), en respectant le profil (âge des enfants, budget). Les sources sont renvoyées
+   avec leur score.
+
+**Pourquoi une étape d'analyse ?** Avec `mistral-embed`, une question hors sujet (« match du PSG ce soir » :
+0,76) obtient un score proche de celui d'une vraie question (« cinéma en plein air » : 0,74). Un seuil de
+similarité ne suffit donc pas à la filtrer.
+
+**Garde-fous** : réponse fixe pour les questions hors sujet et quand aucun événement n'est trouvé (aucun
+risque d'invention) ; les données et messages sont traités comme des données, pas des instructions ;
+« Tarif non communiqué » plutôt qu'un prix déduit ; détection des titres d'événements inventés
+(`unknown_titles`).
+
+**Limites** : le modèle n'est pas déterministe (sur 4 exécutions des 15 scénarios, un test a échoué une fois
+sans pouvoir être reproduit) ; les tarifs sont du texte libre (pas de filtrage strict par budget) ; la
+proximité géographique n'est pas calculée.
 
 ## Notes techniques
 

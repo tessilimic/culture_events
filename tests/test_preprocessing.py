@@ -1,5 +1,6 @@
 """Tests du nettoyage, des filtres (zone, période) et de la structuration."""
 
+import json
 import math
 
 import pandas as pd
@@ -270,3 +271,55 @@ class TestChunkEvents:
     def test_empreinte_stable(self, raw_events, now):
         events, _ = prepare_events(raw_events, now=now)
         assert chunk_events(events)["text_hash"].tolist() == chunk_events(events)["text_hash"].tolist()
+
+
+# --- Séances exactes (timings) ------------------------------------------------------
+class TestParseTimings:
+    @staticmethod
+    def parse(value, cutoff="2025-12-12T12:00:00+00:00"):
+        from chatbot_rag_culture.preprocessing import parse_timings
+
+        return parse_timings(
+            value,
+            pd.Timestamp("2026-01-01T10:00:00+00:00"),
+            pd.Timestamp("2026-01-31T12:00:00+00:00"),
+            pd.Timestamp(cutoff),
+        )
+
+    def test_chaine_json_convertie_en_utc_et_triee(self):
+        timings = ('[{"begin": "2026-01-10T15:00:00+01:00", "end": "2026-01-10T16:00:00+01:00"},'
+                   ' {"begin": "2026-01-03T15:00:00+01:00", "end": "2026-01-03T16:00:00+01:00"}]')
+        assert self.parse(timings) == [
+            {"begin": "2026-01-03T14:00:00+00:00", "end": "2026-01-03T15:00:00+00:00"},
+            {"begin": "2026-01-10T14:00:00+00:00", "end": "2026-01-10T15:00:00+00:00"},
+        ]
+
+    def test_seances_anciennes_doublons_et_invalides_ignores(self):
+        timings = [
+            {"begin": "2024-01-01T10:00:00+00:00", "end": "2024-01-01T11:00:00+00:00"},  # trop ancienne
+            {"begin": "2026-01-05T10:00:00+00:00", "end": "2026-01-05T11:00:00+00:00"},
+            {"begin": "2026-01-05T10:00:00+00:00", "end": "2026-01-05T11:00:00+00:00"},  # doublon
+            {"begin": "2026-01-06T12:00:00+00:00", "end": "2026-01-06T11:00:00+00:00"},  # fin < début
+            {"begin": "pas une date", "end": None},
+            "n'importe quoi",
+        ]
+        assert self.parse(timings) == [
+            {"begin": "2026-01-05T10:00:00+00:00", "end": "2026-01-05T11:00:00+00:00"}
+        ]
+
+    @pytest.mark.parametrize("value", [None, "", "{json cassé", "[]", []])
+    def test_repli_sur_la_periode_globale(self, value):
+        assert self.parse(value) == [
+            {"begin": "2026-01-01T10:00:00+00:00", "end": "2026-01-31T12:00:00+00:00"}
+        ]
+
+
+def test_prepare_events_conserve_les_seances(now):
+    timings = [
+        {"begin": "2027-01-06T18:00:00+00:00", "end": "2027-01-06T20:00:00+00:00"},
+        {"begin": "2027-01-13T18:00:00+00:00", "end": "2027-01-13T20:00:00+00:00"},
+    ]
+    events, _ = prepare_events([make_event("recurrent", timings=json.dumps(timings))], now=now)
+    assert [o["begin"] for o in events.loc[0, "occurrences"]] == [
+        "2027-01-06T18:00:00+00:00", "2027-01-13T18:00:00+00:00"
+    ]

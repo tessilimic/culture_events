@@ -240,3 +240,45 @@ def test_mistral_embeddings_interface_langchain():
     query = embeddings.embed_query("a")
     assert len(documents) == 2 and isinstance(documents[0], list)
     assert query == documents[0]
+
+
+def test_filtre_sur_les_seances_reelles():
+    """Un événement « les mercredis » n'est pas retenu pour un samedi, même si sa période
+    globale englobe ce samedi."""
+    wednesday = datetime(2027, 1, 6, 18, tzinfo=timezone.utc)
+    metadata = {
+        "first_begin_ts": wednesday.timestamp(),
+        "last_end_ts": (wednesday + timedelta(days=21, hours=2)).timestamp(),
+        "occurrences": [
+            [(wednesday + timedelta(days=7 * i)).timestamp(),
+             (wednesday + timedelta(days=7 * i, hours=2)).timestamp()]
+            for i in range(4)
+        ],
+    }
+    saturday = datetime(2027, 1, 9, tzinfo=timezone.utc)
+    assert not date_filter(saturday, saturday + timedelta(days=1))(metadata)
+    assert date_filter(wednesday + timedelta(days=7), wednesday + timedelta(days=7, hours=1))(metadata)
+    assert date_filter(saturday)(metadata)  # « à partir de samedi » : séances suivantes
+
+
+def test_seance_de_nuit_et_exposition_en_cours():
+    sunday_night = datetime(2026, 12, 13, 18, 30, tzinfo=timezone.utc)  # 19h30 -> 2h (Paris)
+    monday = datetime(2026, 12, 13, 23, tzinfo=timezone.utc)  # lundi 0h à Paris
+    night = {"first_begin_ts": sunday_night.timestamp(),
+             "last_end_ts": (sunday_night + timedelta(hours=6, minutes=30)).timestamp(),
+             "occurrences": [[sunday_night.timestamp(),
+                              (sunday_night + timedelta(hours=6, minutes=30)).timestamp()]]}
+    assert not date_filter(monday, monday + timedelta(days=7))(night)
+
+    exhibition_start = datetime(2026, 11, 1, tzinfo=timezone.utc)
+    exhibition = {"first_begin_ts": exhibition_start.timestamp(),
+                  "last_end_ts": (exhibition_start + timedelta(days=90)).timestamp(),
+                  "occurrences": [[exhibition_start.timestamp(),
+                                   (exhibition_start + timedelta(days=90)).timestamp()]]}
+    assert date_filter(monday, monday + timedelta(days=7))(exhibition)
+
+
+def test_seances_dans_les_metadonnees(store):
+    occurrences = store.docstore.search("bientot-0").metadata["occurrences"]
+    begin = (NOW + timedelta(days=5)).timestamp()
+    assert occurrences == [[pytest.approx(begin), pytest.approx(begin)]]

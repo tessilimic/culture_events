@@ -42,6 +42,7 @@ FIELDS = [
     "daterange_fr",
     "firstdate_begin",
     "lastdate_end",
+    "timings",  # séances exactes (début/fin de chaque occurrence)
     "updatedat",
     "location_name",
     "location_address",
