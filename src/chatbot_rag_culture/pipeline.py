@@ -1,4 +1,4 @@
-"""Pipeline complet : collecte -> nettoyage/filtrage -> chunks -> vecteurs Mistral.
+"""Pipeline complet : collecte -> nettoyage/filtrage -> chunks -> vecteurs Mistral -> index Faiss.
 
 Usage :
     uv run python -m chatbot_rag_culture.pipeline                    # tout
@@ -11,6 +11,7 @@ Fichiers produits (dossier data/, non versionné) :
     processed/chunks.parquet             1 ligne = 1 chunk de texte (+ métadonnées)
     processed/embeddings.npy             vecteurs Mistral, ligne i <-> chunk i
     processed/embeddings_cache.parquet   cache des vecteurs déjà calculés
+    processed/faiss_index/               base vectorielle Faiss (LangChain) + métadonnées
     processed/quality_report.json        rapport qualité (lignes écartées par motif)
 """
 
@@ -28,6 +29,7 @@ from .config import DEFAULT_ZONE, LOOKBACK_DAYS, PROCESSED_DIR, RAW_DIR
 from .embeddings import create_mistral_client, embed_chunks
 from .openagenda import build_where_clause, fetch_events, load_raw, save_raw
 from .preprocessing import check_events, chunk_events, prepare_events
+from .vectorstore import build_from_processed
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +77,9 @@ def run(
         )
         np.save(output_dir / "embeddings.npy", vectors)
         report["dimension_vecteurs"] = int(vectors.shape[1])
+
+        # 5. Base vectorielle Faiss (construite, vérifiée, enregistrée)
+        report.update(build_from_processed(output_dir))
 
     report["date_execution"] = now.isoformat(timespec="seconds")
     (output_dir / "quality_report.json").write_text(

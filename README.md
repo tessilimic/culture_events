@@ -31,18 +31,20 @@ Construire un chatbot intelligent capable de répondre aux questions des utilisa
 .
 ├── notebooks/
 │   ├── 01_imports_et_configuration.ipynb   # Imports et initialisation du client Mistral
-│   └── 02_collecte_et_verification.ipynb   # Contrôle des données : zone, période, qualité, vecteurs
+│   ├── 02_collecte_et_verification.ipynb   # Contrôle des données : zone, période, qualité, vecteurs
+│   └── 03_base_vectorielle_faiss.ipynb     # Index Faiss : vérification, choix de l'algorithme, recherches
 ├── src/
 │   └── chatbot_rag_culture/     # Code source du package Python
 │       ├── config.py            # Zone (Paris), période, chemins, clé API Mistral
 │       ├── openagenda.py        # Collecte des événements via l'API Open Agenda
 │       ├── preprocessing.py     # Nettoyage, filtres et structuration (pandas)
 │       ├── embeddings.py        # Vectorisation avec Mistral (lots, reprises, cache)
-│       └── pipeline.py          # Enchaîne collecte -> nettoyage -> chunks -> vecteurs
+│       ├── vectorstore.py       # Base vectorielle Faiss via LangChain : index, métadonnées, recherche
+│       └── pipeline.py          # Enchaîne collecte -> nettoyage -> chunks -> vecteurs -> index
 ├── tests/                       # Tests unitaires (pytest) + tests d'intégration
 ├── data/                        # Données générées par le pipeline (NON versionné)
 │   ├── raw/                     #   réponses brutes de l'API
-│   └── processed/               #   events.parquet, chunks.parquet, embeddings.npy…
+│   └── processed/               #   events.parquet, chunks.parquet, embeddings.npy, faiss_index/…
 ├── .venv/                       # Environnement virtuel (local, NON versionné)
 ├── .env                         # Vos secrets (local, NON versionné) : à créer
 ├── .env.example                 # Modèle du fichier .env (versionné, sans vraie clé)
@@ -145,8 +147,11 @@ Ouvrez ensuite `notebooks/01_imports_et_configuration.ipynb` et vérifiez que le
 ### 6. Récupérer et vectoriser les événements
 
 ```bash
-# Pipeline complet : téléchargement Open Agenda -> nettoyage -> chunks -> vecteurs Mistral
+# Pipeline complet : téléchargement Open Agenda -> nettoyage -> chunks -> vecteurs Mistral -> index Faiss
 uv run python -m chatbot_rag_culture.pipeline
+
+# Reconstruire uniquement l'index Faiss à partir des vecteurs existants (aucun appel à Mistral)
+uv run python -m chatbot_rag_culture.vectorstore
 
 # Sans appel à Mistral (pas besoin de clé API) : utile pour tester la collecte
 uv run python -m chatbot_rag_culture.pipeline --skip-embeddings
@@ -174,7 +179,9 @@ uv run pytest
 uv run pytest -m integration
 ```
 
-Les tests d'intégration vérifient aussi les vecteurs produits par le pipeline (étape 6) :
+Les tests d'intégration vérifient aussi la base vectorielle : index complet et cohérent, pertinence des
+recherches via LangChain, filtre « à venir », rappel de HNSW par rapport à la recherche exacte, et vitesse.
+Ils vérifient également les vecteurs produits par le pipeline (étape 6) :
 un vecteur par chunk, vecteurs valides et alignés sur les bons textes, et **pertinence de la
 recherche** (pour « concert de jazz », au moins 7 des 10 événements les plus proches doivent parler de jazz).
 Ces tests sont ignorés tant que le pipeline n'a pas été lancé avec la vectorisation.
@@ -223,6 +230,33 @@ reste compréhensible. Les chunks sont vectorisés avec `mistral-embed` (vecteur
 **Point de vigilance : tous les événements ne sont pas culturels.** Environ 19 % des événements parisiens
 viennent de l'agenda « Mes événements France Travail » (recrutement, ateliers emploi). Ils sont conservés pour
 l'instant ; la colonne `source_agenda` permet de les exclure.
+
+## Base vectorielle (Faiss + LangChain)
+
+**Contenu.** Chaque chunk est stocké comme un `Document` LangChain : le texte vectorisé (en-tête et description)
+et les métadonnées de l'événement (identifiant, titre, description complète, dates en ISO et en horodatage,
+lieu, adresse, code postal, coordonnées, mots-clés, tarifs, âges, statut, format, URL, agenda source).
+L'index est enregistré dans `data/processed/faiss_index/` (`index.faiss`, `index.pkl`, `index_info.json`).
+
+**Algorithme : HNSW** (`IndexHNSWFlat`, M=64, efConstruction=200, efSearch=64), sur des vecteurs normalisés
+en produit scalaire, c'est-à-dire en similarité cosinus. Mesuré sur les vrais vecteurs (notebook 03) :
+
+| Index | Latence / requête | Rappel@10 |
+|---|---|---|
+| Flat (recherche exacte) | ≈ 7 ms | 100 % |
+| **HNSW efSearch=64 (retenu)** | **≈ 0,5 ms** | **≈ 100 %** |
+| IVF128 nprobe=16 | ≈ 0,8 ms | ≈ 97 % |
+
+**Recherche.** `search_events(store, "concert de jazz", k=5, date_from=maintenant)` renvoie les événements les
+plus proches. Chaque événement n'apparaît qu'une fois, et un filtre de dates optionnel est disponible.
+Le temps de réponse est dominé par la vectorisation de la question par Mistral (≈ 200 ms).
+
+**Vérifications** (`check_index`, exécutée à chaque construction) : nombre de vecteurs, présence de chaque chunk
+et de chaque événement, métadonnées, vecteurs stockés identiques aux vecteurs calculés, et auto-recherche
+(chaque vecteur doit se retrouver lui-même). C'est ce contrôle qui a conduit à choisir M=64 plutôt que 32.
+
+> L'index stocke ses documents au format pickle (format LangChain) : ne chargez jamais un index venant d'une
+> source inconnue.
 
 ## Notes techniques
 

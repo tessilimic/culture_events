@@ -151,3 +151,98 @@ def test_recherche_semantique_pertinente(artifacts, mistral_client, question, mo
     )
     share = top["text"].str.lower().str.contains(mot_attendu).mean()
     assert share >= 0.7, top[["score", "title"]]
+
+
+# --- Base vectorielle Faiss (data/processed/faiss_index) --------------------------
+# Construite par le pipeline ou par : uv run python -m chatbot_rag_culture.vectorstore
+
+QUESTIONS = [
+    ("concert de jazz", "jazz"),
+    ("atelier pour enfants", "enfant"),
+    ("exposition de photographie", "photo"),
+    # Limite constatée : « spectacle de théâtre » ne donne que 5/10 résultats sur le
+    # théâtre (le mot « spectacle » attire ex. une conférence sur « le spectacle » en
+    # photographie). Une question plus précise fonctionne : 8/10.
+    ("pièce de théâtre", "théâtr"),
+    ("visite d'un monument pendant les journées du patrimoine", "patrimoine"),
+]
+
+
+@pytest.fixture(scope="module")
+def store(artifacts, mistral_client):
+    from chatbot_rag_culture.config import PROCESSED_DIR
+    from chatbot_rag_culture.vectorstore import MistralEmbeddings, load_vectorstore
+
+    folder = PROCESSED_DIR / "faiss_index"
+    if not (folder / "index.faiss").exists():
+        pytest.skip("Index Faiss absent : lancez python -m chatbot_rag_culture.vectorstore")
+    return load_vectorstore(folder, MistralEmbeddings(mistral_client))
+
+
+@pytest.fixture(scope="module")
+def question_vectors(store):
+    return np.asarray(store.embeddings.embed_documents([q for q, _ in QUESTIONS]), dtype=np.float32)
+
+
+def test_index_complet_et_coherent(store, artifacts):
+    """Tous les chunks/événements sont indexés, avec les bons textes, vecteurs et métadonnées."""
+    from chatbot_rag_culture.vectorstore import check_index
+
+    events, chunks, vectors = artifacts
+    assert store.index.ntotal == len(chunks)
+    assert check_index(store, chunks, events, vectors) == []
+
+
+def test_index_utilise_hnsw(store):
+    import faiss
+
+    assert isinstance(store.index, faiss.IndexHNSWFlat)
+    assert store.index.metric_type == faiss.METRIC_INNER_PRODUCT
+
+
+@pytest.mark.parametrize("question, mot_attendu", QUESTIONS)
+def test_recherche_langchain_pertinente(store, question, mot_attendu):
+    from chatbot_rag_culture.vectorstore import search_events
+
+    results = search_events(store, question, k=10)
+    assert len(results) == 10
+    share = np.mean([mot_attendu in doc.page_content.lower() for doc, _ in results])
+    assert share >= 0.7, [doc.metadata["title"] for doc, _ in results]
+
+
+def test_recherche_evenements_a_venir(store):
+    from chatbot_rag_culture.vectorstore import search_events
+
+    now = datetime.now(timezone.utc)
+    results = search_events(store, "concert de jazz", k=10, date_from=now)
+    assert len(results) == 10
+    for doc, _ in results:
+        assert datetime.fromisoformat(doc.metadata["last_end"]) >= now
+        assert doc.metadata["title"] and doc.metadata["location_name"] and doc.metadata["url"]
+    assert np.mean(["jazz" in doc.page_content.lower() for doc, _ in results]) >= 0.7
+
+
+def test_hnsw_aussi_precis_que_la_recherche_exacte(store, artifacts, question_vectors):
+    """Rappel@10 de HNSW mesuré sur de vraies questions, par rapport à la recherche exacte."""
+    import faiss
+
+    _, _, vectors = artifacts
+    exact = faiss.IndexFlatIP(vectors.shape[1])
+    exact.add(vectors)
+    _, truth = exact.search(question_vectors, 10)
+    _, found = store.index.search(question_vectors, 10)
+    recall = np.mean([len(set(f) & set(t)) / 10 for f, t in zip(found, truth)])
+    assert recall >= 0.95
+
+
+def test_recherche_faiss_rapide(store, question_vectors):
+    """La recherche Faiss seule (hors appel Mistral) doit prendre moins de 5 ms."""
+    import time
+
+    queries = np.repeat(question_vectors, 20, axis=0)
+    store.index.search(queries[:1], 10)  # préchauffage
+    start = time.perf_counter()
+    for query in queries:
+        store.index.search(query[None, :], 10)
+    latency_ms = (time.perf_counter() - start) / len(queries) * 1000
+    assert latency_ms < 5, f"{latency_ms:.2f} ms par requête"
