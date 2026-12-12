@@ -8,8 +8,16 @@ authors = [
 ]
 requires-python = ">=3.11"
 dependencies = [
+    "faiss-cpu>=1.16.1",
     "ipykernel>=7.4.0",
     "jupyter>=1.1.1",
+    "langchain>=1.6.0",
+    "langchain-community>=0.4.2",
+    "langchain-huggingface>=1.3.0",
+    "mistralai>=3.11.0",
+    "python-dotenv>=1.2.4",
+    "sentence-transformers>=6.3.0",
+    "torch>=2.15.0",
 ]
 
 [project.scripts]
@@ -18,3 +26,13 @@ chatbot-rag-culture = "chatbot_rag_culture:main"
 [build-system]
 requires = ["uv_build>=0.13.1,<0.14.0"]
 build-backend = "uv_build"
+
+# PyTorch (dépendance de sentence-transformers) : version CPU uniquement,
+# pour éviter de télécharger plusieurs Go de librairies CUDA (comme faiss-cpu vs faiss-gpu).
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
