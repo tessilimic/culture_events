@@ -25,6 +25,7 @@ Construire un chatbot intelligent capable de répondre aux questions des utilisa
 | LLM (chatbot) | `langchain-mistralai` (`mistral-small`, `mistral-medium`) | Nécessite une clé API Mistral |
 | API REST | `fastapi`, `uvicorn` | Endpoints `/ask`, `/rebuild`, interface web, documentation `/docs` |
 | Évaluation | `ragas` | Fidélité, pertinence, couverture documentaire (juge : Mistral) |
+| Conteneur | Docker (`python:3.11-slim`, uv) | API exécutable partout, sans installer Python |
 | Secrets | `python-dotenv` | Lecture de la clé depuis `.env` |
 | Notebooks | `jupyter`, `ipykernel` | |
 | Tests | `pytest`, `httpx` | `httpx` : client de test de l'API |
@@ -59,6 +60,9 @@ Construire un chatbot intelligent capable de répondre aux questions des utilisa
 ├── .env                         # Vos secrets (local, NON versionné) : à créer
 ├── .env.example                 # Modèle du fichier .env (versionné, sans vraie clé)
 ├── .gitignore                   # Fichiers exclus du dépôt Git
+├── Dockerfile                   # Image de l'API (build en deux étapes, utilisateur non root)
+├── compose.yaml                 # Lancement de l'image en une commande (port, .env, volume data/)
+├── .dockerignore                # Fichiers exclus de l'image (.env, .venv, data/, notebooks…)
 ├── .python-version              # Version de Python utilisée (3.11)
 ├── pyproject.toml               # Métadonnées du projet et dépendances
 ├── uv.lock                      # Versions exactes des dépendances (géré par uv)
@@ -292,6 +296,124 @@ Ces tests sont ignorés tant que le pipeline n'a pas été lancé avec la vector
 | `/rebuild` renvoie 403 | `ADMIN_API_KEY` n'est pas défini dans `.env` : ajoutez-le et redémarrez l'API. |
 | `/ask` renvoie 503 | Index Faiss absent : lancez le pipeline (étape 6) ou `POST /rebuild`. |
 
+## Lancer avec Docker
+
+L'image contient l'**API REST** (FastAPI + Faiss + Mistral) et son interface web. Seul Docker est
+nécessaire (Docker Desktop sous Windows / macOS), pas Python.
+
+**Ce qui n'est pas dans l'image, et pourquoi :**
+- **La clé Mistral** (et `ADMIN_API_KEY`) : fournie au lancement par `--env-file .env`. Une image ne doit
+  jamais contenir de secret.
+- **Les données** (index Faiss, ~100 Mo, régénérables) : dossier `data/` monté comme volume sur
+  `/app/data`. Le même index sert en local et dans le conteneur, et `/rebuild` l'écrit dans ce dossier.
+- **Les notebooks, Jupyter, torch et Ragas** : inutiles pour l'API. Ils sont dans des groupes de
+  dépendances (`notebooks`, `evaluation`) installés en local mais pas dans l'image : celle-ci fait environ
+  750 Mo (1 Go avec Ragas seul, davantage avec torch).
+
+### 1. Préparer
+
+```bash
+cp .env.example .env      # puis renseignez MISTRAL_API_KEY et ADMIN_API_KEY (voir étape 3 et 8)
+```
+
+L'index Faiss doit exister dans `data/processed/faiss_index/`. Deux cas :
+- vous avez déjà lancé le pipeline en local (étape 6) : rien à faire ;
+- sinon, démarrez le conteneur, puis créez l'index avec `POST /rebuild` et `{"refresh_data": true}` (voir
+  plus bas). La collecte et la vectorisation de quelque 13 000 textes prennent plusieurs minutes et
+  consomment des crédits Mistral. Les reconstructions suivantes réutilisent le cache des vecteurs.
+
+### 2. Construire et lancer
+
+Avec Docker Compose (le plus simple) :
+
+```bash
+docker compose up --build -d     # construit l'image et lance l'API en arrière-plan
+docker compose logs -f           # suivre les logs (Ctrl+C pour quitter)
+docker compose down              # arrêter
+```
+
+Ou avec les commandes Docker classiques :
+
+```bash
+docker build -t chatbot-rag-culture .
+
+# macOS / Linux / Git Bash
+docker run -d --name chatbot -p 8000:8000 --env-file .env -v "$(pwd)/data:/app/data" chatbot-rag-culture
+# Windows PowerShell
+docker run -d --name chatbot -p 8000:8000 --env-file .env -v "${PWD}/data:/app/data" chatbot-rag-culture
+
+docker logs -f chatbot           # logs
+docker stop chatbot; docker rm chatbot
+```
+
+Le premier build prend quelques minutes, puis les builds suivants réutilisent les couches de dépendances
+tant que `pyproject.toml` et `uv.lock` ne changent pas. Au démarrage, le conteneur charge l'index en
+quelques secondes. `docker ps` affiche ensuite l'état `healthy` : Docker interroge `/health` toutes les
+30 secondes.
+
+### 3. Tester
+
+Ouvrez **http://localhost:8000** (interface web) ou **http://localhost:8000/docs** (documentation interactive :
+bouton « Try it out » sur chaque endpoint).
+
+En ligne de commande (macOS / Linux / Git Bash) :
+
+```bash
+# État du service : "status": "ok" et le nombre de vecteurs chargés
+curl http://localhost:8000/health
+
+# Question simple
+curl -X POST http://localhost:8000/ask -H "Content-Type: application/json" \
+  -d '{"question": "Quels concerts de jazz cette semaine ?"}'
+
+# Question avec profil et relance (historique de la conversation)
+curl -X POST http://localhost:8000/ask -H "Content-Type: application/json" -d '{
+  "question": "Et le week-end prochain ?",
+  "history": [{"role": "user", "content": "Une sortie pour mes enfants ce week-end ?"},
+              {"role": "assistant", "content": "Je vous propose ..."}],
+  "profile": {"avec_enfants": true, "ages_des_enfants": [6, 9], "budget": "gratuit"}
+}'
+
+# Erreur attendue : question vide -> 422
+curl -i -X POST http://localhost:8000/ask -H "Content-Type: application/json" -d '{"question": ""}'
+
+# Reconstruction de l'index (clé d'administration requise) -> 202, puis suivi
+curl -X POST http://localhost:8000/rebuild -H "X-API-Key: <votre ADMIN_API_KEY>"
+curl http://localhost:8000/rebuild/status
+# Sans clé -> 401
+curl -i -X POST http://localhost:8000/rebuild
+```
+
+Sous **Windows PowerShell**, `curl` désigne une autre commande : utilisez `Invoke-RestMethod`.
+
+```powershell
+Invoke-RestMethod http://localhost:8000/health
+
+$body = @{ question = "Quels concerts de jazz cette semaine ?" } | ConvertTo-Json
+$r = Invoke-RestMethod -Method Post http://localhost:8000/ask -ContentType "application/json; charset=utf-8" `
+  -Body ([Text.Encoding]::UTF8.GetBytes($body))
+$r.answer
+$r.sources | Format-Table title, dates, score
+
+Invoke-RestMethod -Method Post http://localhost:8000/rebuild -Headers @{ "X-API-Key" = "<votre ADMIN_API_KEY>" }
+Invoke-RestMethod http://localhost:8000/rebuild/status
+```
+
+Pour lancer le **test fonctionnel** contre le conteneur, faites-le depuis l'environnement local
+(`uv run pytest tests/api_test.py`) : les tests ne sont pas copiés dans l'image.
+
+**Sécurité du conteneur** : l'API tourne avec un utilisateur sans privilèges (`app`), l'image ne contient
+ni `.env` ni données, et un seul port est exposé. L'API tourne en un seul processus, parce que le
+chatbot, le cache et l'état de `/rebuild` sont en mémoire. Pour monter en charge, il faudrait plusieurs
+conteneurs derrière un répartiteur de charge, avec un cache partagé.
+
+| Problème | Solution |
+|---|---|
+| `/health` : `degraded`, `/ask` : 503 | Index absent : le volume `data/` n'est pas monté ou est vide. Vérifiez `-v`, ou lancez `POST /rebuild` avec `{"refresh_data": true}`. |
+| `/rebuild` : 403 | `ADMIN_API_KEY` vide dans `.env` : renseignez-la puis relancez le conteneur. |
+| `/ask` : 502 | Clé Mistral invalide ou crédits épuisés : voir `docker logs`. |
+| `port is already allocated` | Le port 8000 est pris : utilisez `-p 8080:8000`, puis http://localhost:8080. |
+
 ## Données : source, filtres et nettoyage
 
 **Source.** Jeu de données public [« Événements publics OpenAgenda »](https://public.opendatasoft.com/explore/dataset/evenements-publics-openagenda/),
@@ -465,6 +587,7 @@ créé à chaque évaluation (sinon : « Event loop is closed »).
 Ajoutez un paquet avec uv, puis régénérez `requirements.txt` pour que les deux fichiers restent synchronisés :
 
 ```bash
-uv add <paquet>
+uv add <paquet>                       # dépendance de l'API (incluse dans l'image Docker)
+uv add --group notebooks <paquet>     # notebooks uniquement (groupes : dev, notebooks, evaluation)
 uv export --format requirements-txt --no-hashes --no-emit-project --no-header --emit-index-url -o requirements.txt
 ```

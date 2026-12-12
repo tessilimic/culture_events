@@ -1,0 +1,19 @@
+# Fichiers exclus du contexte de build Docker (image plus légère, aucun secret copié).
+.env
+.git
+.gitignore
+.venv
+env/
+venv/
+data/
+notebooks/
+tests/
+anaconda_projects/
+**/__pycache__
+**/*.pyc
+.pytest_cache/
+.ipynb_checkpoints/
+requirements.txt
+Dockerfile
+compose.yaml
+.dockerignore

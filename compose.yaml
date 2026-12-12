@@ -1,0 +1,12 @@
+# Lancement en une commande : docker compose up --build
+# Équivalent de : docker build + docker run avec la clé (.env), le port et le volume de données.
+services:
+  api:
+    build: .
+    image: chatbot-rag-culture:latest
+    ports:
+      - "8000:8000"
+    env_file: .env            # MISTRAL_API_KEY, ADMIN_API_KEY, ASK_RATE_LIMIT
+    volumes:
+      - ./data:/app/data      # index Faiss existant ; /rebuild y écrit le nouvel index
+    restart: unless-stopped

@@ -13,7 +13,8 @@ from dotenv import load_dotenv
 
 # --- Chemins -----------------------------------------------------------------
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DATA_DIR = PROJECT_ROOT / "data"
+# Dossier des données : modifiable avec la variable DATA_DIR (ex. volume Docker).
+DATA_DIR = Path(os.getenv("DATA_DIR") or PROJECT_ROOT / "data")
 RAW_DIR = DATA_DIR / "raw"  # Réponses brutes de l'API Open Agenda
 PROCESSED_DIR = DATA_DIR / "processed"  # Données nettoyées et vecteurs
 
