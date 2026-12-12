@@ -8,6 +8,8 @@ Construire un chatbot intelligent capable de répondre aux questions des utilisa
 2. **Indexer** ces données dans une base vectorielle **FAISS**, à partir d'embeddings **Hugging Face** calculés en local.
 3. **Retrouver** les événements les plus pertinents pour une question donnée.
 4. **Générer** une réponse en langage naturel avec un LLM **Mistral**, à partir des événements retrouvés.
+5. **Exposer** le chatbot via une **API REST** (FastAPI) avec une interface web simple, et **évaluer**
+   automatiquement la qualité des réponses avec **Ragas**.
 
 ## Stack technique
 
@@ -21,9 +23,11 @@ Construire un chatbot intelligent capable de répondre aux questions des utilisa
 | Calcul (embeddings) | `torch` (version CPU) | Les librairies CUDA (plusieurs Go) ne sont pas téléchargées |
 | Vecteurs (embeddings) | `mistralai` (`mistral-embed`) | Nécessite une clé API Mistral |
 | LLM (chatbot) | `langchain-mistralai` (`mistral-small`, `mistral-medium`) | Nécessite une clé API Mistral |
+| API REST | `fastapi`, `uvicorn` | Endpoints `/ask`, `/rebuild`, interface web, documentation `/docs` |
+| Évaluation | `ragas` | Fidélité, pertinence, couverture documentaire (juge : Mistral) |
 | Secrets | `python-dotenv` | Lecture de la clé depuis `.env` |
 | Notebooks | `jupyter`, `ipykernel` | |
-| Tests | `pytest` | |
+| Tests | `pytest`, `httpx` | `httpx` : client de test de l'API |
 
 ## Structure du projet
 
@@ -43,11 +47,14 @@ Construire un chatbot intelligent capable de répondre aux questions des utilisa
 │       ├── vectorstore.py       # Base vectorielle Faiss via LangChain : index, métadonnées, recherche
 │       ├── projector.py         # Export de l'index vers TensorFlow Embedding Projector
 │       ├── chatbot.py           # Chatbot RAG : chaîne LangChain Faiss + Mistral, interface en ligne de commande
+│       ├── api.py               # API REST FastAPI (/ask, /rebuild) + interface web
+│       ├── evaluation.py        # Évaluation automatique des réponses avec Ragas
 │       └── pipeline.py          # Enchaîne collecte -> nettoyage -> chunks -> vecteurs -> index
 ├── tests/                       # Tests unitaires (pytest) + tests d'intégration
+│   └── api_test.py              #   test fonctionnel de l'API
 ├── data/                        # Données générées par le pipeline (NON versionné)
 │   ├── raw/                     #   réponses brutes de l'API
-│   └── processed/               #   events.parquet, chunks.parquet, embeddings.npy, faiss_index/…
+│   └── processed/               #   events.parquet, chunks.parquet, embeddings.npy, faiss_index/, evaluation/…
 ├── .venv/                       # Environnement virtuel (local, NON versionné)
 ├── .env                         # Vos secrets (local, NON versionné) : à créer
 ├── .env.example                 # Modèle du fichier .env (versionné, sans vraie clé)
@@ -177,7 +184,7 @@ indiquant combien d'événements ont été écartés et pourquoi. Le notebook
 ```bash
 uv run python -m chatbot_rag_culture.chatbot
 # Avec un profil (recommandations personnalisées) et l'affichage des sources et scores :
-uv run python -m chatbot_rag_culture.chatbot --interets "jazz, théâtre" --enfants --budget "gratuit" --sources
+uv run python -m chatbot_rag_culture.chatbot --interets "jazz, théâtre" --ages-enfants "6, 9" --budget "gratuit" --sources
 ```
 
 Depuis Python ou un notebook :
@@ -185,14 +192,67 @@ Depuis Python ou un notebook :
 ```python
 from chatbot_rag_culture.chatbot import ChatSession, CultureChatbot
 
-session = ChatSession(CultureChatbot(), profile={"centres_interet": ["jazz"], "avec_enfants": True})
+session = ChatSession(CultureChatbot(), profile={"centres_interet": ["jazz"], "ages_des_enfants": [6, 9]})
 reponse = session.ask("Quels concerts ce week-end ?")
 print(reponse.answer)    # réponse rédigée
 reponse.sources          # événements utilisés, avec leur score de similarité
 reponse = session.ask("Et le mois prochain ?")  # la conversation est mémorisée
 ```
 
-### 8. Lancer les tests
+### 8. Lancer l'API REST et l'interface web
+
+```bash
+uv run uvicorn chatbot_rag_culture.api:app --port 8000
+```
+
+Puis ouvrez **http://127.0.0.1:8000** (interface : question, réponse augmentée, sources, et reconstruction
+de la base) ou **http://127.0.0.1:8000/docs** (documentation interactive OpenAPI, pour essayer chaque endpoint).
+
+| Endpoint | Rôle | Réponses possibles |
+|---|---|---|
+| `GET /` | Interface web | 200 |
+| `GET /health` | État du service et nombre de vecteurs chargés | 200 (`ok` ou `degraded`) |
+| `POST /ask` | Question -> réponse générée + sources (titre, dates, lieu, lien, score) | 200, 422 requête invalide, 429 trop de requêtes, 503 index absent, 502 erreur Mistral |
+| `POST /rebuild` | Reconstruit la base vectorielle en arrière-plan (protégé) | 202 lancé, 401 clé invalide, 403 désactivé, 409 déjà en cours, 422 |
+| `GET /rebuild/status` | Avancement de la reconstruction (`running`, `succeeded`, `failed`) | 200 |
+
+```bash
+# Poser une question (profil facultatif, historique facultatif pour les relances)
+curl -X POST http://127.0.0.1:8000/ask -H "Content-Type: application/json" \
+  -d '{"question": "Des concerts de jazz ce week-end ?", "profile": {"budget": "moins de 20 €"}}'
+
+# Reconstruire l'index à partir des vecteurs existants (rapide, aucun appel à Mistral)
+curl -X POST http://127.0.0.1:8000/rebuild -H "X-API-Key: <ADMIN_API_KEY>"
+# Recollecter Open Agenda + vectoriser les nouveaux événements + reconstruire l'index
+curl -X POST http://127.0.0.1:8000/rebuild -H "X-API-Key: <ADMIN_API_KEY>" \
+  -H "Content-Type: application/json" -d '{"refresh_data": true}'
+```
+
+**Sécurité.** `/rebuild` coûte du temps de calcul (et des crédits Mistral avec `refresh_data`) : il exige
+l'en-tête `X-API-Key`, comparé à la variable `ADMIN_API_KEY` du fichier `.env` (comparaison à temps constant).
+Sans `ADMIN_API_KEY`, l'endpoint est **désactivé**. Générez une clé avec
+`python -c "import secrets; print(secrets.token_urlsafe(32))"`. `/ask` est limité à 30 questions par minute
+et par adresse IP (`ASK_RATE_LIMIT`, 0 pour désactiver). Les messages d'erreur ne révèlent aucun détail
+interne (détails dans les logs du serveur). Pour une exposition publique, placez en plus l'API derrière
+HTTPS (reverse proxy) : la clé circule dans un en-tête.
+
+**Performances.** Le chatbot (index Faiss en mémoire, clients Mistral, chaîne LangChain) est chargé **une
+seule fois** au démarrage, pas à chaque requête. Les questions identiques du même jour sont servies depuis
+un **cache** (10 minutes, réponse en quelques millisecondes au lieu de 3 à 8 s). La reconstruction tourne
+en arrière-plan : l'API continue de répondre avec l'ancien index, puis bascule **à chaud** sur le nouveau,
+sans redémarrage. Si l'index est absent au démarrage, l'API démarre quand même (`/health` : `degraded`,
+`/ask` : 503) et `/rebuild` permet de le créer.
+
+### 9. Évaluer la qualité des réponses (Ragas)
+
+```bash
+uv run python -m chatbot_rag_culture.evaluation            # 8 questions ciblées + 6 ouvertes, ~2 min
+uv run python -m chatbot_rag_culture.evaluation --targeted 20 --judge mistral-large-latest
+```
+
+Voir la section [Évaluation](#évaluation-ragas) pour les métriques et les résultats.
+
+### 10. Lancer les tests
 
 ```bash
 # Tests unitaires : rapides, sans réseau ni clé API
@@ -201,6 +261,11 @@ uv run pytest
 # Tests d'intégration : appellent réellement Open Agenda (et Mistral si la clé est configurée)
 uv run pytest -m integration
 ```
+
+Le **test fonctionnel de l'API** (`tests/api_test.py`) vérifie chaque endpoint avec un faux chatbot
+(réponses, cache, historique, 12 cas de requêtes invalides, erreur Mistral sans fuite d'information, limite
+de débit, clé d'administration absente / fausse / non configurée, reconstruction réussie, en échec, déjà en
+cours, démarrage sans index), puis avec le vrai chatbot dans `-m integration`.
 
 Les **scénarios d'interaction** avec le vrai chatbot (`tests/test_chatbot_scenarios.py`, inclus dans
 `-m integration`, environ 2 minutes) testent : recherche simple, dates relatives (« ce week-end »), relance
@@ -224,6 +289,8 @@ Ces tests sont ignorés tant que le pipeline n'a pas été lancé avec la vector
 | `DeprecationWarning: langchain-community is being sunset` | Simple avertissement, sans conséquence : voir la note ci-dessous. |
 | `FileNotFoundError: ... events.parquet` dans le notebook 02 | Lancez d'abord le pipeline (étape 6). |
 | Erreur 401 pendant la vectorisation | Clé API Mistral invalide : vérifiez `.env`. |
+| `/rebuild` renvoie 403 | `ADMIN_API_KEY` n'est pas défini dans `.env` : ajoutez-le et redémarrez l'API. |
+| `/ask` renvoie 503 | Index Faiss absent : lancez le pipeline (étape 6) ou `POST /rebuild`. |
 
 ## Données : source, filtres et nettoyage
 
@@ -310,6 +377,10 @@ Chaîne LangChain (LCEL) en trois étapes :
 2. **Recherche Faiss** : similarité cosinus, et seuls les résultats au-dessus de 0,70 et à moins de 0,06 du
    meilleur score sont gardés. Le filtre porte sur les **séances réelles** de chaque événement (un événement
    « les mercredis » n'est pas proposé pour un samedi). Par défaut, seuls les événements à venir sont proposés.
+   Si le profil donne l'**âge des enfants**, les événements dont la tranche d'âge exclut un enfant sont
+   écartés en Python (le modèle de rédaction ne respectait pas toujours cette consigne).
+   Une période « aujourd'hui seulement » que l'utilisateur n'a pas demandée (le modèle d'analyse lisait
+   parfois « Où voir… ? » comme « aujourd'hui ») est annulée : problème détecté par l'évaluation Ragas.
 3. **Rédaction** (`mistral-medium`) : la réponse est fondée uniquement sur les événements retrouvés (titre,
    séances, lieu, tarif, lien), en respectant le profil (âge des enfants, budget). Les sources sont renvoyées
    avec leur score.
@@ -323,9 +394,57 @@ risque d'invention) ; les données et messages sont traités comme des données,
 « Tarif non communiqué » plutôt qu'un prix déduit ; détection des titres d'événements inventés
 (`unknown_titles`).
 
-**Limites** : le modèle n'est pas déterministe (sur 4 exécutions des 15 scénarios, un test a échoué une fois
-sans pouvoir être reproduit) ; les tarifs sont du texte libre (pas de filtrage strict par budget) ; la
-proximité géographique n'est pas calculée.
+**Limites** : le modèle n'est pas déterministe : un scénario peut échouer ponctuellement (le plus fragile est
+le profil famille, selon les événements du week-end et la requête formulée par le modèle d'analyse) ; les
+tarifs sont du texte libre (pas de filtrage strict par budget) ; un âge écrit seulement dans la description
+(« Cité des bébés ») n'est pas filtré ; la proximité géographique n'est pas calculée.
+
+## Évaluation (Ragas)
+
+`chatbot_rag_culture.evaluation` interroge le vrai chatbot puis calcule avec **Ragas** quatre métriques
+(entre 0 et 1), évaluées par un modèle Mistral :
+
+| Métrique Ragas | Ce qu'elle mesure | Question posée |
+|---|---|---|
+| `faithfulness` | **Fidélité au contexte** : part des affirmations de la réponse justifiées par les événements retrouvés | Le chatbot invente-t-il ? |
+| `answer_relevancy` | **Pertinence** : la réponse traite-t-elle la question (questions régénérées depuis la réponse, comparées par embeddings) | Répond-il à la question ? |
+| `context_recall` | **Couverture documentaire** : part de la réponse de référence présente dans les événements retrouvés | La recherche Faiss ramène-t-elle le bon événement ? |
+| `llm_context_precision_without_reference` | **Précision du contexte** : part des événements retrouvés réellement utiles, selon leur rang | La recherche ramène-t-elle du bruit ? |
+
+**Jeu d'évaluation.** 8 questions **ciblées**, générées à partir d'événements à venir tirés au hasard dans
+l'index (graine fixe) : `mistral-small` écrit la question qu'un habitant poserait, sans citer le titre ; la
+référence (titre, dates, lieu) vient des métadonnées, donc elle est exacte. 6 questions **ouvertes** écrites à
+la main (sans réponse unique, donc sans `context_recall`). Le taux d'**événement attendu retrouvé** dans les
+sources est aussi calculé.
+
+**Résultats** (12 décembre 2026, juge `mistral-medium`, 14 questions) :
+
+| Métrique | Avant correction | Après correction |
+|---|---|---|
+| Fidélité (`faithfulness`) | 0,89 | 0,89 |
+| Pertinence (`answer_relevancy`) | 0,78 | 0,78 |
+| Couverture documentaire (`context_recall`) | 0,57 | **0,75** |
+| Précision du contexte | 0,58 | 0,37 |
+| Événement attendu retrouvé | 50 % | **75 %** |
+
+La première évaluation a révélé que des questions sans date (« Où voir l'exposition… au Jeu de Paume ? »)
+étaient limitées au jour même : la correction (voir [Chatbot](#chatbot-rag)) a fait passer la couverture
+documentaire de 0,57 à 0,75. La **précision du contexte** est la métrique la plus basse : jusqu'à 8
+événements sont transmis au modèle, qui n'en retient que 2 à 5 (règle volontaire : le modèle choisit
+les plus adaptés). Elle varie aussi beaucoup d'une exécution à l'autre (0,58 puis 0,37 sur des contextes
+comparables). Les résultats détaillés sont écrits dans `data/processed/evaluation/` (`ragas_details.csv`,
+`ragas_summary.json`).
+
+**Précautions.** Le juge par défaut (`mistral-medium`) est aussi le modèle qui rédige les réponses : il
+peut être indulgent avec lui-même. `--judge mistral-large-latest` donne un avis plus indépendant, mais
+environ 15 fois plus lentement. Les scores d'un LLM juge varient d'une exécution à l'autre : comparez des
+moyennes sur plusieurs questions, pas des scores isolés. Le test `tests/test_evaluation.py` (intégration)
+vérifie des seuils minimaux (fidélité ≥ 0,75, pertinence ≥ 0,5, couverture ≥ 0,5, précision ≥ 0,3).
+
+**Compatibilité.** Ragas 0.4 et `langchain-mistralai` : quand Ragas demande plusieurs générations
+(`answer_relevancy`), LangChain additionne les compteurs de jetons de Mistral, dont certains sont des
+dictionnaires (`TypeError`). La classe `RagasChatMistral` corrige ce calcul. Un nouveau client Mistral est
+créé à chaque évaluation (sinon : « Event loop is closed »).
 
 ## Notes techniques
 

@@ -16,10 +16,14 @@ from chatbot_rag_culture.chatbot import (
     CultureChatbot,
     QueryAnalysis,
     Source,
+    child_ages,
+    drop_unrequested_today,
+    filter_by_age,
     filter_by_score,
     format_context,
     format_profile,
     format_today,
+    mentions_time,
     reference_dates,
     resolve_period,
     unknown_titles,
@@ -320,3 +324,85 @@ def test_seances_de_la_periode_dans_le_contexte():
     context = format_context([(_doc("Atelier", occurrences=occurrences), 0.8)], base, None)
     assert "Séances dans la période demandée : samedi 2 janvier 2027 à 11h00; " in context
     assert "Tarifs et conditions : non communiqués" in context
+
+
+# --- Période « aujourd'hui » non demandée --------------------------------------------
+TODAY = date(2026, 12, 12)  # NOW en heure de Paris
+
+
+def _today_only(**kwargs):
+    return QueryAnalysis(intent="recherche_evenements", date_from=TODAY, date_to=TODAY, **kwargs)
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("Où voir l'exposition William Klein ?", False),
+    ("Où puis-je assister à une scène ouverte ?", False),
+    ("Un concert ce soir ?", True),
+    ("Que faire aujourd'hui ?", True),
+    ("Des expos samedi ?", True),
+    ("Le 12 décembre ?", True),
+    ("Anything tonight?", True),
+    ("Pendant les vacances de Noël ?", True),
+])
+def test_mentions_time(text, expected):
+    assert mentions_time(text) is expected
+
+
+def test_drop_unrequested_today_annule_la_periode_inventee():
+    result = drop_unrequested_today(_today_only(), "Où voir l'exposition au Jeu de Paume ?", [], NOW)
+    assert (result.date_from, result.date_to) == (None, None)
+
+
+def test_drop_unrequested_today_garde_les_periodes_demandees():
+    analysis = _today_only()
+    assert drop_unrequested_today(analysis, "Un concert ce soir ?", [], NOW) is analysis
+    # Relance : la période vient d'un message précédent de l'utilisateur
+    history = [HumanMessage("Que faire aujourd'hui ?"), AIMessage("Voici…")]
+    assert drop_unrequested_today(analysis, "Et pour les enfants ?", history, NOW) is analysis
+    # Autre période que « aujourd'hui » : jamais modifiée
+    weekend = QueryAnalysis(intent="recherche_evenements", date_from=TODAY,
+                            date_to=TODAY + timedelta(days=1))
+    assert drop_unrequested_today(weekend, "Où sortir ?", [], NOW) is weekend
+
+
+def test_chatbot_n_applique_pas_une_periode_non_demandee(store):
+    bot, _, _ = make_bot(store, analysis_json(date_from="2026-12-12", date_to="2026-12-12"))
+    response = bot.ask("Où voir un concert ?", now=NOW)
+    assert response.date_from == NOW and response.date_to is None
+
+
+# --- Filtre strict sur l'âge des enfants ----------------------------------------------
+@pytest.mark.parametrize("profile, expected", [
+    (None, []),
+    ({"avec_enfants": True}, []),
+    ({"ages_des_enfants": "6 et 9 ans"}, [6, 9]),
+    ({"ages_des_enfants": [9, 6, 6]}, [6, 9]),
+    ({"ages_des_enfants": "6, 9 et 45"}, [6, 9]),  # un adulte n'est pas un enfant
+])
+def test_child_ages(profile, expected):
+    assert child_ages(profile) == expected
+
+
+def test_filter_by_age():
+    def doc(name, age_min=None, age_max=None):
+        return Document(name, metadata={"age_min": age_min, "age_max": age_max}), 0.8
+
+    results = [doc("2-6", 2, 6), doc("3-5", 3, 5), doc("2-10", 2, 10), doc("6-12", 6, 12),
+               doc("10+", 10, None), doc("sans âge"), doc("adultes", 18, 99)]
+    kept = [d.page_content for d, _ in filter_by_age(results, [6, 9])]
+    assert kept == ["2-10", "6-12", "sans âge"]
+    assert filter_by_age(results, []) == results
+
+
+def test_chatbot_applique_le_filtre_d_age(store):
+    bot, _, _ = make_bot(store, analysis_json(), answers=["A", "B"])
+    first = bot.ask("Une sortie ?", now=NOW).sources
+    assert first
+    excluded = first[0].uid
+    for doc in store.docstore._dict.values():  # l'événement le mieux classé : 2 à 5 ans
+        if doc.metadata["uid"] == excluded:
+            doc.metadata.update(age_min=2, age_max=5)
+
+    bot.analysis_llm.responses.append(analysis_json())
+    second = bot.ask("Une sortie ?", profile={"ages_des_enfants": [6, 9]}, now=NOW).sources
+    assert second and excluded not in {s.uid for s in second}

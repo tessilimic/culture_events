@@ -157,6 +157,7 @@ class ChatbotResponse:
     date_from: datetime | None = None
     date_to: datetime | None = None
     context: str = ""  # événements transmis au modèle (traçabilité, évaluation)
+    contexts: list[str] = field(default_factory=list)  # un bloc par événement (Ragas)
 
 
 # --- Prompts -------------------------------------------------------------------------
@@ -170,11 +171,16 @@ Repères de dates (utilise-les tels quels, au format AAAA-MM-JJ) :
 {calendar}
 Pour un mois cité (« en février »), prends ce mois dans le futur le plus proche.
 Si aucune période n'est mentionnée (ni dans le message, ni dans la conversation récente \
-pour une relance), laisse date_from et date_to à null.
+pour une relance), laisse date_from et date_to à null. Le présent (« Où voir… », « Où \
+puis-je assister à… », « Quels sont les concerts… ») ne désigne PAS aujourd'hui : n'utilise \
+la date du jour que si le message dit « aujourd'hui », « ce soir » ou « maintenant ».
 
 Exemples (avec des dates fictives) :
 - « Je cherche un concert de jazz » -> recherche_evenements, « concert de jazz », date_from \
 null, date_to null (aucune période demandée : n'en invente pas).
+- « Où voir une exposition de photos sur New York ? », « Où puis-je assister à une scène \
+ouverte ? » -> recherche_evenements, date_from null, date_to null.
+- « Un concert ce soir ? » -> recherche_evenements, « concert », date du jour.
 - « Des concerts de jazz ce week-end ? » -> recherche_evenements, « concert de jazz », dates du \
 week-end, include_past false, français.
 - Après une question sur le jazz : « Et le mois prochain ? » -> recherche_evenements, « concert \
@@ -336,6 +342,37 @@ def filter_by_score(
     return [(d, s) for d, s in results if s >= min_score and s >= best - max_gap]
 
 
+def child_ages(profile: dict[str, Any] | None) -> list[int]:
+    """Âges des enfants du profil (« 6 et 9 ans » ou [6, 9]), entre 0 et 17 ans."""
+    value = (profile or {}).get("ages_des_enfants")
+    if not value:
+        return []
+    text = " ".join(map(str, value)) if isinstance(value, (list, tuple)) else str(value)
+    return sorted({int(n) for n in re.findall(r"\d+", text) if int(n) < 18})
+
+
+def filter_by_age(
+    results: list[tuple[Document, float]], ages: list[int]
+) -> list[tuple[Document, float]]:
+    """Écarte les événements dont la tranche d'âge exclut un des enfants.
+
+    Contrainte stricte, appliquée en Python plutôt que confiée au modèle de langage.
+    Un événement sans âge indiqué est conservé.
+    """
+    if not ages:
+        return results
+    youngest, oldest = min(ages), max(ages)
+    kept = []
+    for doc, score in results:
+        age_min, age_max = doc.metadata.get("age_min"), doc.metadata.get("age_max")
+        if age_min is not None and age_min > youngest:
+            continue
+        if age_max is not None and age_max < oldest:
+            continue
+        kept.append((doc, score))
+    return kept
+
+
 MAX_LISTED_OCCURRENCES = 5
 
 
@@ -369,6 +406,15 @@ def format_context(
     """Contexte transmis au modèle : un bloc par événement, avec son score et ses séances."""
     if not results:
         return "(aucun événement trouvé)"
+    return "\n\n".join(format_context_blocks(results, start, end))
+
+
+def format_context_blocks(
+    results: list[tuple[Document, float]],
+    start: datetime | None = None,
+    end: datetime | None = None,
+) -> list[str]:
+    """Un bloc de texte par événement (utilisé seul par l'évaluation Ragas)."""
     blocks = []
     for number, (doc, score) in enumerate(results, start=1):
         md = doc.metadata
@@ -404,7 +450,7 @@ def format_context(
         if md.get("url"):
             lines.append(f"Lien : {md['url']}")
         blocks.append("\n".join(lines))
-    return "\n\n".join(blocks)
+    return blocks
 
 
 def to_sources(results: list[tuple[Document, float]]) -> list[Source]:
@@ -446,6 +492,40 @@ def _is_date_text(text: str) -> bool:
         return bool(re.search(r"\d", text))
     is_period = bool(re.search(r"\d", text)) or any(w in _PERIOD_WORDS for w in words)
     return is_period and all(w in _DATE_WORDS for w in words)
+
+
+_TIME_MARKERS = _PERIOD_WORDS | {
+    "maintenant", "now", "journée", "midi", "nuit", "vacances", "fête", "noël", "réveillon",
+    "été", "hiver", "printemps", "automne", "année", "an", "jours", "semaines", "bientôt",
+    "prochainement", "tard", "tôt", "currently", "night", "evening", "weekend",
+}
+
+
+def mentions_time(text: str) -> bool:
+    """Le texte contient-il un repère temporel (mot de période ou nombre) ?"""
+    lowered = text.lower()
+    return bool(re.search(r"\d", lowered)) or any(
+        w in _TIME_MARKERS for w in re.findall(r"[a-zéèêëàâîïôûùç]+", lowered)
+    )
+
+
+def drop_unrequested_today(
+    analysis: QueryAnalysis, question: str, history: list[BaseMessage], now: datetime
+) -> QueryAnalysis:
+    """Annule une période « aujourd'hui seulement » que l'utilisateur n'a pas demandée.
+
+    Le modèle d'analyse interprète parfois le présent (« Où voir l'exposition… ? »)
+    comme « aujourd'hui », ce qui écarte tous les événements des jours suivants.
+    Sans aucun repère temporel dans la question ni dans les derniers messages de
+    l'utilisateur (relance), on revient à « tous les événements à venir ».
+    """
+    today = now.astimezone(PARIS_TZ).date()
+    if not (analysis.date_from == today and analysis.date_to in (None, today)):
+        return analysis
+    user_texts = [question] + [m.content for m in history if isinstance(m, HumanMessage)]
+    if any(mentions_time(str(text)) for text in user_texts):
+        return analysis
+    return analysis.model_copy(update={"date_from": None, "date_to": None})
 
 
 def unknown_titles(answer: str, sources: list[Source]) -> list[str]:
@@ -561,10 +641,14 @@ class CultureChatbot:
 
     # -- Étapes --
     def _retrieve(self, x: dict) -> dict:
-        analysis: QueryAnalysis = x["analysis"]
+        analysis = drop_unrequested_today(x["analysis"], x["question"], x["history"], x["now"])
         start, end = resolve_period(analysis, x["now"])
         query = analysis.search_query.strip() or x["question"]
-        results = search_events(self.store, query, k=self.top_k, date_from=start, date_to=end)
+        ages = x.get("child_ages") or []
+        # Avec un filtre d'âge, on cherche plus large pour garder assez de candidats.
+        k = self.top_k * 3 if ages else self.top_k
+        results = search_events(self.store, query, k=k, date_from=start, date_to=end)
+        results = filter_by_age(results, ages)[: self.top_k]
         return {
             "results": filter_by_score(results, self.min_score, self.max_gap),
             "date_from": start,
@@ -575,11 +659,12 @@ class CultureChatbot:
     def _answer(self, x: dict, answer_chain: Runnable) -> ChatbotResponse:
         retrieval = x["retrieval"]
         results = retrieval["results"]
+        blocks = format_context_blocks(results, retrieval["date_from"], retrieval["date_to"])
+        context = "\n\n".join(blocks)
         if not results:  # rien à proposer : réponse fixe, pas de risque d'invention
             period = retrieval["period"]
             answer = NO_RESULT_ANSWER.format(period=f" ({period})")
         else:
-            context = format_context(results, retrieval["date_from"], retrieval["date_to"])
             answer = answer_chain.invoke({
                 **x, "context": context, "period": retrieval["period"],
                 "language": x["analysis"].language,
@@ -590,8 +675,8 @@ class CultureChatbot:
             analysis=x["analysis"],
             date_from=retrieval["date_from"],
             date_to=retrieval["date_to"],
-            context=format_context(results, retrieval["date_from"], retrieval["date_to"])
-            if results else "",
+            context=context,
+            contexts=blocks,
         )
 
     @staticmethod
@@ -612,7 +697,8 @@ class CultureChatbot:
             question: message de l'utilisateur.
             history: messages précédents (HumanMessage / AIMessage), pour les relances.
             profile: préférences, ex. {"centres_interet": ["jazz"], "quartier": "11e",
-                "avec_enfants": True, "budget": "gratuit"}.
+                "avec_enfants": True, "ages_des_enfants": [6, 9], "budget": "gratuit"}.
+                Les âges des enfants filtrent strictement les événements (tranche d'âge).
             now: date de référence (par défaut : maintenant).
         """
         question = question.strip()
@@ -623,6 +709,7 @@ class CultureChatbot:
             "question": question[:2000],
             "history": (history or [])[-MAX_HISTORY_MESSAGES:],
             "profile": format_profile(profile),
+            "child_ages": child_ages(profile),
             "today": format_today(now),
             "calendar": reference_dates(now),
             "now": now,
@@ -649,6 +736,7 @@ def main() -> None:
     parser.add_argument("--interets", help="Centres d'intérêt, ex. « jazz, théâtre »")
     parser.add_argument("--quartier", help="Quartier ou arrondissement préféré, ex. « 11e »")
     parser.add_argument("--enfants", action="store_true", help="Sorties avec des enfants")
+    parser.add_argument("--ages-enfants", help="Âges des enfants, ex. « 6, 9 »")
     parser.add_argument("--budget", help="Ex. « gratuit », « moins de 20 € »")
     parser.add_argument("--sources", action="store_true", help="Afficher les sources et scores")
     args = parser.parse_args()
@@ -656,7 +744,8 @@ def main() -> None:
     profile = {
         "centres_interet": [i.strip() for i in args.interets.split(",")] if args.interets else None,
         "quartier": args.quartier,
-        "avec_enfants": args.enfants,
+        "avec_enfants": args.enfants or bool(args.ages_enfants),
+        "ages_des_enfants": args.ages_enfants,
         "budget": args.budget,
     }
     print("Chargement de la base vectorielle…")

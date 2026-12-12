@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.11"
 dependencies = [
     "faiss-cpu>=1.16.1",
+    "fastapi>=0.168.0",
     "ipykernel>=7.4.0",
     "jupyter>=1.1.1",
     "langchain>=1.6.0",
@@ -19,10 +20,12 @@ dependencies = [
     "pandas>=3.1.2",
     "pyarrow>=26.0.1",
     "python-dotenv>=1.2.4",
+    "ragas>=0.4.4",
     "requests>=2.34.2",
     "sentence-transformers>=6.3.0",
     "torch>=2.15.0",
     "tzdata>=2026.6",
+    "uvicorn[standard]>=0.56.0",
 ]
 
 [project.scripts]
@@ -44,6 +47,7 @@ torch = [{ index = "pytorch-cpu" }]
 
 [dependency-groups]
 dev = [
+    "httpx>=0.29.0",
     "pytest>=9.2.0",
 ]
 
