@@ -40,6 +40,7 @@ Construire un chatbot intelligent capable de répondre aux questions des utilisa
 │       ├── preprocessing.py     # Nettoyage, filtres et structuration (pandas)
 │       ├── embeddings.py        # Vectorisation avec Mistral (lots, reprises, cache)
 │       ├── vectorstore.py       # Base vectorielle Faiss via LangChain : index, métadonnées, recherche
+│       ├── projector.py         # Export de l'index vers TensorFlow Embedding Projector
 │       └── pipeline.py          # Enchaîne collecte -> nettoyage -> chunks -> vecteurs -> index
 ├── tests/                       # Tests unitaires (pytest) + tests d'intégration
 ├── data/                        # Données générées par le pipeline (NON versionné)
@@ -254,6 +255,18 @@ Le temps de réponse est dominé par la vectorisation de la question par Mistral
 **Vérifications** (`check_index`, exécutée à chaque construction) : nombre de vecteurs, présence de chaque chunk
 et de chaque événement, métadonnées, vecteurs stockés identiques aux vecteurs calculés, et auto-recherche
 (chaque vecteur doit se retrouver lui-même). C'est ce contrôle qui a conduit à choisir M=64 plutôt que 32.
+
+**Visualiser la base.** Faiss n'a pas d'interface graphique ; on peut explorer l'index avec
+[TensorFlow Embedding Projector](https://projector.tensorflow.org) (vue 2D/3D en PCA, t-SNE ou UMAP) :
+
+```bash
+uv run python -m chatbot_rag_culture.projector        # échantillon de 5 000 événements (~38 Mo)
+uv run python -m chatbot_rag_culture.projector --all  # tous les événements (~90 Mo, plus lent)
+```
+
+Ouvrez ensuite le site, cliquez sur **Load**, chargez `data/processed/projector/vectors.tsv` (étape 1) puis
+`metadata.tsv` (étape 2). Dans le panneau de gauche, « Color by » permet de colorer les points par période,
+agenda source, mot-clé ou arrondissement.
 
 > L'index stocke ses documents au format pickle (format LangChain) : ne chargez jamais un index venant d'une
 > source inconnue.
