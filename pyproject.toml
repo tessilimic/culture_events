@@ -1,0 +1,20 @@
+[project]
+name = "chatbot-rag-culture"
+version = "0.1.0"
+description = "Chatbot RAG pour répondre aux questions sur les événements culturels à venir"
+readme = "README.md"
+authors = [
+    { name = "theastronomer", email = "cherif187@hotmail.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "ipykernel>=7.4.0",
+    "jupyter>=1.1.1",
+]
+
+[project.scripts]
+chatbot-rag-culture = "chatbot_rag_culture:main"
+
+[build-system]
+requires = ["uv_build>=0.13.1,<0.14.0"]
+build-backend = "uv_build"

@@ -1,0 +1,19 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+env/
+venv/
+
+# Secrets (clés API, etc.)
+.env
+
+# Jupyter / Anaconda
+.ipynb_checkpoints/
+anaconda_projects/
